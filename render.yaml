@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: movie-bot
+    runtime: docker
+    plan: starter
+    region: frankfurt
+    healthCheckPath: /
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        value: "1853625"
+      - key: CHANNEL_ID
+        sync: false
+      - key: CHANNEL_URL
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: DB_PATH
+        value: /data/bot.db
+      - key: SUB_TTL
+        value: "300"
+    disk:
+      name: botdata
+      mountPath: /data
+      sizeGB: 1
