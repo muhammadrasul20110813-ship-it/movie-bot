@@ -176,13 +176,15 @@ def short(text: str, n: int = 46) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
-async def build_table():
+async def build_table(for_admin: bool = False):
     async with db.execute(
         "SELECT code, description FROM movies ORDER BY created_at DESC"
     ) as cur:
         rows = await cur.fetchall()
     if not rows:
-        return "📺 <b>Video jadvali hozircha bo'sh.</b>\nYangi video: /add", None
+        if for_admin:
+            return "📺 <b>Video jadvali hozircha bo'sh.</b>\nYangi video: /add", None
+        return "📺 <b>Video jadvali hozircha bo'sh.</b>", None
 
     lines = ["📺 <b>Video jadvali</b> — kod va qisqacha tavsif:\n"]
     buttons = []
@@ -216,10 +218,14 @@ async def remember_table(chat_id: int, message_id: int) -> None:
 
 async def refresh_tables() -> None:
     """Yangi video qo'shilganda/o'chirilganda barcha jadvallarni yangilaydi."""
-    text, markup = await build_table()
     async with db.execute("SELECT chat_id, message_id FROM tables") as cur:
         rows = await cur.fetchall()
+    cache = {}
     for row in rows:
+        is_admin = int(row["chat_id"]) in ADMIN_IDS
+        if is_admin not in cache:
+            cache[is_admin] = await build_table(for_admin=is_admin)
+        text, markup = cache[is_admin]
         try:
             await bot.edit_message_text(
                 chat_id=row["chat_id"],
@@ -292,17 +298,25 @@ class DeleteMovie(StatesGroup):
     code = State()
 
 
+class Broadcast(StatesGroup):
+    message = State()
+
+
 # ===================== HANDLER'LAR =====================
 @dp.message(CommandStart())
 async def start(message: Message):
     await save_user(message.from_user)
     if message.from_user.id in ADMIN_IDS:
         await message.answer(
-            "Salom admin!\n"
-            "• Yangi video qo'shish: /add\n"
-            "• Videoni o'chirish: /delete\n"
-            "• Jadval: /jadval\n"
-            "• Foydalanuvchilar: /foydalanuvchilar"
+            "👋 <b>Salom admin!</b>\n\n"
+            "• /add — yangi video qo'shish\n"
+            "• /delete — videoni o'chirish\n"
+            "• /jadval — video ro'yxati\n"
+            "• /foydalanuvchilar — foydalanuvchilar soni va ro'yxati\n"
+            "• /stats — statistika\n"
+            "• /broadcast — hammaga xabar yuborish\n"
+            "• /admin — admin panel\n"
+            "• /cancel — amaldagi jarayonni bekor qilish"
         )
         return
     user = message.from_user.first_name or "do'stim"
@@ -320,7 +334,8 @@ async def start(message: Message):
 
 @dp.message(Command("jadval"))
 async def jadval(message: Message):
-    text, markup = await build_table()
+    is_admin = message.from_user.id in ADMIN_IDS
+    text, markup = await build_table(for_admin=is_admin)
     sent = await message.answer(text, reply_markup=markup)
     await remember_table(message.chat.id, sent.message_id)
 
@@ -368,10 +383,93 @@ async def movie_from_table(callback: CallbackQuery):
     await send_movie(callback.message, code, callback.from_user.id)
 
 
+@dp.message(Command("cancel"))
+async def cancel_cmd(message: Message, state: FSMContext):
+    if await state.get_state() is None:
+        await message.answer("Bekor qilinadigan jarayon yo'q.")
+        return
+    await state.clear()
+    await message.answer("✅ Jarayon bekor qilindi.")
+
+
+@dp.message(Command("admin"))
+async def admin_panel(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    await message.answer(
+        "🛠 <b>Admin panel</b>\n\n"
+        "• /add — yangi video qo'shish\n"
+        "• /delete — kod bo'yicha o'chirish\n"
+        "• /jadval — ro'yxat\n"
+        "• /stats — statistika\n"
+        "• /broadcast — hammaga xabar\n"
+        "• /foydalanuvchilar — foydalanuvchilar\n"
+        "• /cancel — bekor qilish"
+    )
+
+
+@dp.message(Command("stats"))
+async def stats_cmd(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    async with db.execute("SELECT COUNT(*) FROM movies") as cur:
+        movies = (await cur.fetchone())[0]
+    async with db.execute("SELECT COUNT(*) FROM users") as cur:
+        users = (await cur.fetchone())[0]
+    async with db.execute(
+        "SELECT code, description, created_at FROM movies ORDER BY created_at DESC LIMIT 5"
+    ) as cur:
+        recent = await cur.fetchall()
+    lines = [
+        "📊 <b>Statistika</b>\n",
+        f"🎬 Videolar: <b>{movies}</b>",
+        f"👥 Foydalanuvchilar: <b>{users}</b>",
+    ]
+    if recent:
+        lines.append("\n<b>So'nggi videolar:</b>")
+        for r in recent:
+            lines.append(
+                f"• <code>{html.escape(r['code'])}</code> — {html.escape(short(r['description']))}"
+            )
+    await message.answer("\n".join(lines))
+@dp.message(Command("broadcast"))
+async def broadcast_start(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    await state.set_state(Broadcast.message)
+    await message.answer(
+        "📣 Hammaga yuboriladigan xabarni yuboring (matn, rasm, video ham bo'ladi).\n"
+        "Bekor qilish: /cancel"
+    )
+
+
+@dp.message(Broadcast.message)
+async def broadcast_send(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    await state.clear()
+    async with db.execute("SELECT user_id FROM users") as cur:
+        rows = await cur.fetchall()
+    ok = 0
+    fail = 0
+    for r in rows:
+        try:
+            await bot.copy_message(
+                chat_id=r["user_id"],
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+            )
+            ok += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            fail += 1
+    await message.answer(f"📣 Yuborildi: <b>{ok}</b>\n⚠️ Xatolik: <b>{fail}</b>")
+
+
 @dp.message(Command("foydalanuvchilar"))
 async def get_users_list(message: Message):
     if message.from_user.id not in ADMIN_IDS:
-        await message.answer("❌ Bu buyruq faqat admin uchun!")
         return
     async with db.execute(
         "SELECT user_id, first_name, username FROM users ORDER BY seen_at DESC"
